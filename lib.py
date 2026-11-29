@@ -9,16 +9,16 @@ from sqlglot.schema import MappingSchema
 from collections import defaultdict
 
 @dataclass(frozen=True)
-class Metadata:
-    host:str
-    database:str
-    objects:List[MetadataObject]
-
-@dataclass(frozen=True)
 class MetadataObject:
     schema:str
     name:str
     columns:List[str]
+
+@dataclass(frozen=True)
+class Metadata:
+    host:str
+    database:str
+    objects:List[MetadataObject]
 
 @dataclass(frozen=True)
 class ColumnLineage:
@@ -31,19 +31,62 @@ class ColumnLineage:
     compute_column:Optional[str] 
 
 
-def find_base_tables(ast:Expression)->Set[str]:
+# OPENROWSET(BULK 'path' , ...)
+
+OPENROWSET_BULK_PATTERN = re.compile(r"\bOPENROWSET\s*\(\s*BULK\b",re.IGNORECASE)
+
+# INSERT INTO target(c1,c2) EXEC proc ... ;
+
+INSERT_EXEC_PATTERN = re.compile(
+    r"(\bINSERT\s+(?:INTO\s+)?(?:\[[^\]]+\]|[^\s(;\[])+\s*(?:\([^)]*\))?)\s*\bEXEC(?:UTE)?\b[^;]*(?=;)",
+    re.IGNORECASE)
+
+def parse_tsql(sql:str)->List[Expression]:
+    """
+
+    Parse tsql for statement that sqlglot cannot parse.
+
+    Change 
+    
+    1. OPENROWSET(BULK 'path',...)  -> OPENROWSET_BULK('path',...) , the path is reported as source
+    2. INSERT INTO t(c1,c2) EXEC proc; -> parse it as INSERT INTO t(c1,c2) SELECT NULL; The statement can be replace with SELECT NULL (without source) because 
+    we cannot actually know the source table of EXEC proc.The statement must end with end ";" (semi comma)
+    
+    """
+    
+    sql = OPENROWSET_BULK_PATTERN.sub("OPENROWSET_BULK(",sql)
+
+    sql = INSERT_EXEC_PATTERN.sub(r"\1 SELECT NULL",sql)
+
+    return parse(sql,dialect="tsql")
+
+def find_base_tables(ast:Expression,exclude:Optional[List[Expression]]=None)->Set[str]:
+    """
+    exclude = table nodes (compared by identity) which must not be counted as a source table
+    """
     
     ctes:Set[str] = set()
 
     tables:Set[str] = set()
 
+    excluded_ids:Set[int] = {id(node) for node in (exclude or [])}
+
     for cte in ast.find_all(exp.CTE):
         ctes.add(cte.alias_or_name)
 
     for table in ast.find_all(exp.Table):
+
+        if id(table) in excluded_ids:
+            continue
+
         #ignore if the table is the cte
         if table.name not in ctes:
-            tables.add(internal_get_table_name(table))
+
+            table_name = internal_get_table_name(table)
+
+            #table valued function such as OPENQUERY(...) has no physical table name
+            if table_name:
+                tables.add(table_name)
 
     return tables
 
@@ -78,7 +121,13 @@ def find_table_relationship(ast:Expression)->List[Tuple[str,str]]:
     relationships:List[Tuple[str,str]] = list()
 
     for join_stm in ast.find_all(exp.Join):
-        joined_table = find_base_tables(join_stm).pop()
+        joined_tables = find_base_tables(join_stm)
+
+        #the join may be on a table valued function (CROSS APPLY dbo.func(...)) which is not a physical table
+        if len(joined_tables)==0:
+            continue
+
+        joined_table = joined_tables.pop()
 
         for from_stm in join_stm.parent_select.find_all(exp.From):
 
@@ -587,6 +636,9 @@ def find_source_target_table(ast:Expression)->List[Tuple[Set[str],List[str]]]:
         (source,target) = internal_find_rename_table_source_target(ast)
     elif internal_is_transaction(ast):
         return output
+    # for EXEC proc / EXEC sp_executesql '...'. We should not treat procedure name as a table
+    elif internal_is_execute(ast):
+        return output
     elif isinstance(ast,exp.Block):
         for expression in ast.expressions:
             output.extend(find_source_target_table(ast=expression))
@@ -619,10 +671,14 @@ def find_source_target_table(ast:Expression)->List[Tuple[Set[str],List[str]]]:
             if table_name is None:
                 table_name = internal_find_create_table_node_table_name(ast)
 
+            if table_name is None:
+                table_name = internal_find_alter_table_node_table_name(ast)
+
             if table_name is not None:
                 target = [table_name]
             
-            source = find_base_tables(ast)
+            if not internal_is_alter_table(ast):
+                source = find_base_tables(ast,exclude=internal_find_write_only_table_nodes(ast))
 
             #for the CREATE TABLE statement , the parser mistake the CREATE TABLE statement as source so 
             #we got to remove it 
@@ -1043,7 +1099,9 @@ def internal_find_select_statement_source_target(ast:Expression)->Tuple[Set[str]
 
         from_join_tables = [
 
-            internal_get_table_name(source) for alias,(node,source) in scope.selected_sources.items() if isinstance(source,exp.Table)
+            internal_get_table_name(source) for alias,(node,source) in scope.selected_sources.items() 
+            # table valued function like (OPENQUERY()) has no physical table name
+            if isinstance(source,exp.Table) and internal_get_table_name(source)
 
         ]
 
@@ -1097,6 +1155,10 @@ def internal_find_update_node_table_name(ast:Expression)->Optional[str]:
     
     table = node.this.find(exp.Table)
 
+    # replace alias with real base table name in UPDATE t SET ... FROM dbo.target AS t
+
+    table = internal_resolve_table_alias(statement=node,table=table)
+
     #put the UPDATE table name as the target
     return internal_get_table_name(table)
 
@@ -1133,12 +1195,77 @@ def internal_find_create_table_node_table_name(ast:Expression)->Optional[str]:
     #put the CREATE TABLE table name as the target
     return internal_get_table_name(table)
 
+def internal_find_alter_table_node_table_name(ast:Expression)->Optional[str]:
+    """
+    Find the table that we ALTER TABLE
+    """
+    if not internal_is_alter_table(ast):
+        return None
+
+    table = ast.find(exp.Alter).find(exp.Table)
+
+    if table is None:
+        return None
+
+    return internal_get_table_name(table)
+
+def internal_is_alter_table(ast:Expression)->bool:
+    """
+    Check whether it contains the ALTER TABLE statement (not ALTER VIEW , ALTER INDEX,...)
+    """
+    node = ast.find(exp.Alter)
+
+    if node is None:
+        return False
+
+    return str(node.args.get("kind") or "").upper()=="TABLE"
+
+def internal_is_execute(ast:Expression)->bool:
+    """
+    Check whether it is the EXEC statement (EXEC proc , EXEC sp_executesql ,...)
+    """
+    return isinstance(ast,exp.Execute)
+
+def internal_find_write_only_table_nodes(ast:Expression)->List[Expression]:
+
+    nodes:List[Expression] = list()
+
+    update = ast.find(exp.Update)
+
+    if update is not None and isinstance(update.this,exp.Table):
+        nodes.append(update.this)
+
+    delete = ast.find(exp.Delete)
+
+    if delete is not None:
+        nodes.extend(delete.args.get("tables") or [])
+
+    return nodes
+
+def internal_resolve_table_alias(statement:Expression,table:exp.Table)->exp.Table:
+    """
+    If table is only an alias. For example UPDATE t SET ... FROM dbo.target AS t , return the table node it refers to, otherwise return 
+    the table itself
+    """
+    #database.schema.table can not be an alias
+    if table.args.get("db") is not None or table.args.get("catalog") is not None:
+        return table
+
+    for candidate in statement.find_all(exp.Table):
+
+        #T-SQL identifier is case insensitive by default
+        if candidate is not table and candidate.alias.lower()==table.name.lower():
+            return candidate
+
+    return table
+
 def internal_is_dml_or_ddl(ast:Expression)->bool:
     return ast.find(exp.Insert) is not None\
     or ast.find(exp.Update) is not None\
     or ast.find(exp.Delete) is not None\
     or ast.find(exp.Create) is not None\
-    or ast.find(exp.Drop) is not None
+    or ast.find(exp.Drop) is not None\
+    or internal_is_alter_table(ast)
 
 
 def internal_is_insert_into(ast:Expression)->bool:
@@ -1213,7 +1340,7 @@ def internal_get_table_name(table_expression:Expression)->str:
 
     schema_name = None
 
-    table_name = table_expression.name
+    table_name = internal_get_table_part_name(table_expression)
 
     if "db" in table_expression.args.keys() and table_expression.args["db"] is not None:
         schema_name = table_expression.args["db"].name
@@ -1222,6 +1349,35 @@ def internal_get_table_name(table_expression:Expression)->str:
         database_name = table_expression.args["catalog"].name
 
     return internal_add_surfix(database_name,".","") + internal_add_surfix(schema_name,".","") + table_name
+
+def internal_get_table_part_name(table_expression:Expression)->str:
+    """
+    get the table name (without database and schema) usint TSQL notation
+    """
+    part = table_expression.args.get("this")
+
+    if isinstance(part,exp.Anonymous):
+
+        # for OPENROWSET(BULK 'path',...) , extract the file name as source
+        if part.name.upper()=="OPENROWSET_BULK" and\
+            len(part.expressions)>0 and\
+            isinstance(part.expressions[0],exp.Literal):
+            return part.expressions[0].name
+
+        return ""
+
+    if isinstance(part,exp.Parameter):
+        return "@"+part.name
+
+    if isinstance(part,exp.Identifier):
+
+        if part.args.get("global_"):
+            return "##"+part.name
+
+        if part.args.get("temporary"):
+            return "#"+part.name
+
+    return table_expression.name
 
 def internal_add_surfix(text:str,surfix:str,false_value:str)->str:
     if text is None:

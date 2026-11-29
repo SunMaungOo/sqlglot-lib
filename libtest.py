@@ -1,8 +1,10 @@
 from lib import find_base_tables,find_cte_dependencies,find_table_relationship
 from lib import find_source_target_table,has_table,find_parseable_ast,find_physical_column
-from lib import Metadata,MetadataObject,find_column_lineage
+from lib import Metadata,MetadataObject,find_column_lineage,parse_tsql
 from sqlglot import parse_one,parse,exp
 from typing import List
+import pytest
+
 
 
 def test_find_base_tables():
@@ -249,7 +251,7 @@ def test_find_source_target_table_single_insert():
     assert len(target)==1
     assert "bar" in target
 
-def test_find_source_target_table_cte_insert_():
+def test_find_source_target_table_cte_insert():
 
     sql = """
     WITH cat AS
@@ -268,8 +270,11 @@ def test_find_source_target_table_cte_insert_():
 
     ast = parse_one(sql=sql)
 
-    (source,target) = find_source_target_table(ast=ast)
+    output = find_source_target_table(ast=ast)
 
+    assert len(output)==1
+
+    source , target = output[0]
     
     assert len(source)==3
     assert "foo" in source
@@ -390,14 +395,9 @@ def test_find_source_target_table_cte_delete():
     (source,target) = output[0]
 
     assert len(source)==3
-    assert "foo" in source
-    assert "product" in source
-    assert "dog" in source
 
-
-    assert len(target)==1
-    assert "foo" in target
-
+    assert source == {"foo","product","dog"}
+    assert target == ["foo"]
 
 def test_find_source_target_table_drop():
 
@@ -526,10 +526,7 @@ def test_find_source_target_table_cte_delete_condition():
     assert "foo" in target
 
 
-def test_string_replace(text):
-    return str.replace(text," ","")
-
-def test_find_source_target_table_create_table():
+def test_find_source_target_table_create_table_as_select():
     sql  = """
 
     CREATE TABLE foo
@@ -2217,82 +2214,440 @@ def test_find_column_lineage_while():
     assert source_lineage[1].target_column=="age"
     assert source_lineage[1].compute_column is None
 
-def tests():
 
-    test_find_base_tables()
-    test_find_cte_dependencies()
-    test_find_table_relationship()
-    test_find_source_target_table_single_select_into()
-    test_find_source_target_table_cte_select_into()
-    test_find_source_target_table_single_insert_into()
-    test_find_source_target_table_single_insert()
-    test_find_source_target_table_single_insert()
-    test_find_source_target_table_cte_insert_into()
-    test_find_source_target_table_single_update()
-    test_find_source_target_table_cte_update()
-    test_find_source_target_table_single_delete()
-    test_find_source_target_table_cte_delete()
-    test_find_source_target_table_drop()
-    test_find_source_target_table_cte_delete_condition()
-    test_find_source_target_table_create_table()
+def test_find_source_target_table_merge_derived_source():
+
+    sql = """
+
+    MERGE INTO dbo.target AS t
+    USING 
+    (
+        SELECT id,
+        value
+        FROM dbo.source
+    ) AS s
+    ON t.id = s.id
+    WHEN MATCHED THEN 
+        UPDATE SET t.value = s.value
+    WHEN NOT MATCHED THEN
+        INSERT (id,value) VALUES (s.id,s.value);
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+
+    output = find_source_target_table(ast=ast)
+
+    assert len(output) == 1
+
+    source , target = output[0]
+
+    assert source == {"dbo.source"}
+    assert target == ["dbo.target"]
+
+
+def test_find_source_target_table_update_alias():
+
+    sql = """
+
+    UPDATE t
+    SET t.value = s.value
+    FROM dbo.target AS t
+    INNER JOIN dbo.source AS s 
+    ON t.id = s.id;
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
     
-
-    test_has_table()
-    test_has_no_table()
-    test_has_table_merge()
-
-    test_find_parseable_ast()
-
-    test_find_source_target_table_single_insert_into_with_database_schema()
-
-    test_physical_column()
-    test_find_source_target_table_if()
-    test_find_source_target_table_if_else()
-    test_find_source_target_table_if_elseif()
-    test_find_source_target_table_if_elseif_else()
-    test_find_source_target_table_nested_if()
-    test_find_source_target_table_while()
-    test_find_source_target_table_merge()
-    test_find_source_target_table_merge_alias()
-    test_find_source_target_table_merge_cte()
-
-    test_find_source_target_table_try()
-    test_find_source_target_table_try_catch()
-    test_find_source_target_table_try_catch_multi_statement()
-
-    test_find_parseable_ast_transaction_marker()
-
-    test_find_source_target_table_try_catch_transaction()
-    test_find_source_target_table_transaction()
-
-    test_find_parseable_ast_set()
-    test_find_source_target_table_set()
-
-    test_find_parseable_ast_declare()
-    test_find_source_target_table_declare()
-
-    test_find_parseable_ast_truncate()
-    test_find_source_target_table_truncate()
-
-    test_find_column_lineage_select()
-    test_find_column_lineage_select_alias()
-    test_find_column_lineage_select_compute()
-    test_find_column_lineage_select_compute_different_column()
-    test_find_column_lineage_select_all()
-    test_find_column_lineage_select_all_multiple_table()
-    test_find_column_lineage_select_all_multiple_table_column_format()
-    test_find_column_lineage_select_all_multiple_table_column_format_v2()
-    test_find_column_lineage_select_into()
-    test_find_column_lineage_select_ctas()
+    output = find_source_target_table(ast=ast)
     
-    test_find_column_lineage_insert_into()
-    test_find_column_lineage_insert_into_compute_column()
+    assert len(output) == 1
+    
+    source , target = output[0]
+    
+    assert source == {"dbo.source","dbo.target"}
+    assert target == ["dbo.target"]
 
-    test_find_column_lineage_update()
+def test_find_source_target_table_update_cte():
 
-    test_find_column_lineage_merge()
+    sql = """
 
-    test_find_column_lineage_while()
+    WITH source_cte AS 
+    (
+        SELECT id,
+        value
+        FROM dbo.source
+    )
+    UPDATE dbo.target
+    SET value = source_cte.value
+    FROM source_cte
+    WHERE dbo.target.id = source_cte.id;
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output)==1
+
+    source,target = output[0]
+
+    assert source == {"dbo.source"}
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_update_nested_select():
+
+    sql = """
+
+    UPDATE dbo.target
+    SET value = ( SELECT MAX(value) FROM dbo.source );
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source , target = output[0]
+
+    assert source == {"dbo.source"}
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_delete_alias_join():
+
+    sql = """
+
+    DELETE t
+    FROM dbo.target AS t
+    INNER JOIN dbo.source AS s 
+    ON t.id = s.id;
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+    
+    source , target = output[0]
+
+    assert source == {"dbo.source","dbo.target"}
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_delete_subquery():
+
+    sql = """
+
+    DELETE 
+    FROM dbo.target
+    WHERE id IN 
+    (
+        SELECT id 
+        FROM dbo.source
+    );
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+    
+    source , target = output[0]
+
+    assert source == {"dbo.source","dbo.target"}
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_temp_table():
+
+    sql = """
+
+    SELECT id,
+    value
+    INTO #temp
+    FROM dbo.source;
+
+    SELECT id
+    FROM #temp;
+
+    """
+
+    ast = parse(sql,dialect="tsql")
+
+    parseable_ast = find_parseable_ast(ast)
+
+    assert len(parseable_ast) == 2
+
+    first_output = find_source_target_table(parseable_ast[0])
+
+    assert first_output == [({"dbo.source"},["#temp"])]
+
+    second = find_source_target_table(parseable_ast[1])
+    
+    assert second == [({"#temp"},[])]
+
+def test_find_source_target_table_table_variable():
+    sql = """
+
+    DECLARE @values TABLE (
+        id int,
+        value int
+    );
+
+    INSERT INTO @values(id, value)
+    SELECT id, value
+    FROM dbo.source;
+
+    """
+
+    ast = parse(sql,dialect="tsql")
+    
+    parseable_ast = find_parseable_ast(ast)
+
+    output = list()
+
+    for ast in parseable_ast:
+        output.extend(find_source_target_table(ast=ast))
+
+    assert ({"dbo.source"},["@values"]) in output
+
+def test_find_source_target_table_insert_values():
+        
+    sql = """
+
+    INSERT INTO dbo.target(id,value)
+    VALUES(1,'hello'); 
+
+    """
+
+    ast = parse_one(sql,dialect="tsql")
+    
+    output = find_source_target_table(ast=ast)
+
+    assert len(output)==1
+
+    source , target = output[0]
+
+    assert source == set()
+    assert target == ["dbo.target"]
+
+
+def test_find_source_target_table_insert_execute():
+    sql = """
+
+    INSERT INTO dbo.target(id,value)
+    EXEC dbo.load_values;
+
+    """
+
+    ast = parse_tsql(sql)[0]
+
+    output = find_source_target_table(ast=ast)
+
+    assert len(output)==1
+
+    source , target = output[0]
+
+    assert source == set()
+    assert target == ["dbo.target"]
+
+
+def test_find_source_target_table_dynamic_execute():
+    sql = """
+
+    EXEC sp_executesql 'SELECT id FROM dbo.source';
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert output == []
+
+def test_find_source_target_table_cross_apply():
+
+
+    sql = """
+
+    SELECT orders.id,
+    func.value
+    FROM dbo.orders
+    CROSS APPLY dbo.split_value(orders.value) AS func;
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source, target = output[0]
+
+    assert source == {"dbo.orders"}
+    assert target == []
+
+
+def test_find_source_target_table_pivot():
+
+    sql = """
+
+    SELECT year,
+    [2024],
+    [2025]
+    FROM dbo.sales
+    PIVOT (
+        SUM(amount)
+        FOR year IN ([2024], [2025])
+    ) AS pivot;
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source, target = output[0]
+
+    assert source == {"dbo.sales"}
+    assert target == []
+
+def test_find_source_target_table_unpivot():
+    sql = """
+    
+    SELECT year, 
+    amount
+    FROM dbo.sales
+    UNPIVOT (
+        amount FOR year IN ([2024], [2025])
+    ) AS unpivot;
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source, target = output[0]
+
+    assert source == {"dbo.sales"}
+    assert target == []
+
+def test_find_source_target_table_create_table():
+
+    sql = """
+    
+    CREATE TABLE dbo.target (
+        id int NOT NULL,
+        value int NULL
+    );
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source, target = output[0]
+
+    assert source == set()
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_alter_table():
+
+    sql = """
+
+    ALTER TABLE dbo.target
+    ADD value bigint NULL;
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    output = find_source_target_table(ast)
+
+    assert len(output) == 1
+
+    source, target = output[0]
+
+    assert source == set()
+    assert target == ["dbo.target"]
+
+def test_find_source_target_table_create_view():
+
+    sql = """
+
+    CREATE VIEW dbo.person_view 
+    AS
+    SELECT id, name
+    FROM dbo.person;
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    
+    output = find_source_target_table(ast)
+    
+    assert len(output) == 1
+    
+    source, target = output[0]
+    
+    assert source == {"dbo.person"}
+    assert target == ["dbo.person_view"]
+
+def test_find_source_target_table_openquery():
+        
+    sql = """
+
+    SELECT * 
+    FROM OPENQUERY
+    (
+        linked_server,
+        'SELECT id,value FROM dbo.remote_source'
+    );
+
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    
+    output = find_source_target_table(ast)
+    
+    assert output == []
+
+def test_find_source_target_table_openrowset():
+    
+    sql = """
+
+    SELECT * 
+    FROM OPENROWSET(
+        BULK 'external/file.parquet',
+        FORMAT = 'PARQUET'
+    ) AS external_data;
+
+    """
+
+    ast = parse_tsql(sql)[0]
+    
+    output = find_source_target_table(ast)
+    
+    assert len(output) == 1
+    
+    source, target = output[0]
+    
+    assert source == {"external/file.parquet"}
+    assert target == []
 
 if __name__=="__main__":
-    tests()
+    raise SystemExit(pytest.main([__file__,"-q"]))
