@@ -6,7 +6,6 @@ from typing import List
 import pytest
 
 
-
 def test_find_base_tables():
     sql = """
 
@@ -2648,6 +2647,774 @@ def test_find_source_target_table_openrowset():
     
     assert source == {"external/file.parquet"}
     assert target == []
+
+def test_find_column_lineage_cte():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["id", "total"],
+            )
+        ],
+    )
+
+    sql = """
+    WITH recent_orders AS (
+        SELECT id, total
+        FROM dbo.orders
+    )
+    SELECT id, total
+    INTO dbo.result
+    FROM recent_orders;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+
+    lineage = lineage_statements[0]
+
+    assert ( "dbo.orders", "id", "dbo.result", "id", None ) in [
+        (
+            item.source_table,
+            item.source_column,
+            item.target_table,
+            item.target_column,
+            item.compute_column,
+        )
+        for item in lineage
+    ]
+
+    assert ( "dbo.orders", "total", "dbo.result", "total", None ) in [
+        (
+            item.source_table,
+            item.source_column,
+            item.target_table,
+            item.target_column,
+            item.compute_column,
+        )
+        for item in lineage
+    ]
+
+def test_find_column_lineage_recursive_cte():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="nodes",
+                columns=["id", "parent_id"],
+            )
+        ],
+    )
+
+    sql = """
+    WITH hierarchy AS (
+        SELECT id, parent_id
+        FROM dbo.nodes
+        UNION ALL
+        SELECT n.id, n.parent_id
+        FROM dbo.nodes AS n
+        INNER JOIN hierarchy AS h
+            ON n.parent_id = h.id
+    )
+    SELECT id, parent_id
+    INTO dbo.result
+    FROM hierarchy;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.nodes"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.nodes"
+        and item.source_column == "parent_id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "parent_id"
+        for item in lineage
+    )
+
+def test_find_column_lineage_derived_table():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["id", "amount"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT derived.id, derived.amount
+    INTO dbo.result
+    FROM (
+        SELECT id, amount
+        FROM dbo.orders
+    ) AS derived;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "amount"
+        and item.target_table == "dbo.result"
+        and item.target_column == "amount"
+        for item in lineage
+    )
+
+def test_find_column_lineage_update_alias():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="source",
+                columns=["value"],
+            )
+        ],
+    )
+
+    sql = """
+    UPDATE t
+    SET t.value = s.value
+    FROM dbo.target AS t
+    INNER JOIN dbo.source AS s ON t.id = s.id;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert len(lineage) == 1
+    item = lineage[0]
+    assert item.source_table == "dbo.source"
+    assert item.source_column == "value"
+    assert item.target_table == "dbo.target"
+    assert item.target_column == "value"
+    assert item.compute_column is None
+
+def test_find_column_lineage_update_subquery():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="source",
+                columns=["value"],
+            )
+        ],
+    )
+
+    sql = """
+    UPDATE dbo.target
+    SET value = (
+        SELECT MAX(value)
+        FROM dbo.source
+    );
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert len(lineage) == 1
+    item = lineage[0]
+    assert item.source_table == "dbo.source"
+    assert item.source_column == "value"
+    assert item.target_table == "dbo.target"
+    assert item.target_column == "value"
+    assert item.compute_column is not None
+
+def test_find_column_lineage_merge_alias_derived_source():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="source",
+                columns=["id", "value"],
+            )
+        ],
+    )
+
+    sql = """
+    MERGE INTO dbo.target AS t
+    USING (
+        SELECT id, value
+        FROM dbo.source
+    ) AS s
+    ON t.id = s.id
+    WHEN MATCHED THEN
+        UPDATE SET t.value = s.value
+    WHEN NOT MATCHED THEN
+        INSERT (id, value) VALUES (s.id, s.value);
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.source"
+        and item.source_column == "id"
+        and item.target_table == "dbo.target"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.source"
+        and item.source_column == "value"
+        and item.target_table == "dbo.target"
+        and item.target_column == "value"
+        for item in lineage
+    )
+
+def test_find_column_lineage_insert_values():
+    
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[],
+    )
+
+    sql = """
+    INSERT INTO dbo.target(id, value)
+    VALUES (1, 'fixed');
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert lineage_statements == [[]]
+
+def test_find_column_lineage_insert_exec():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[],
+    )
+
+    sql = """
+    INSERT INTO dbo.target(id, value)
+    EXEC dbo.load_values;
+    """
+
+    ast = parse_tsql(sql)[0]
+
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert lineage_statements == []
+
+def test_find_column_lineage_union_all():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="a",
+                columns=["id"],
+            ),
+            MetadataObject(
+                schema="dbo",
+                name="b",
+                columns=["id"],
+            ),
+        ],
+    )
+
+    sql = """
+    SELECT id
+    INTO dbo.result
+    FROM dbo.a
+    UNION ALL
+    SELECT id
+    FROM dbo.b;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.a"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.b"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+
+def test_find_column_lineage_except():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="a",
+                columns=["id"],
+            ),
+            MetadataObject(
+                schema="dbo",
+                name="b",
+                columns=["id"],
+            ),
+        ],
+    )
+
+    sql = """
+    SELECT id
+    INTO dbo.result
+    FROM dbo.a
+    EXCEPT
+    SELECT id
+    FROM dbo.b;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.a"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.b"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+
+def test_find_column_lineage_cross_apply():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["id", "value"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT o.id, f.value
+    INTO dbo.result
+    FROM dbo.orders AS o
+    CROSS APPLY dbo.split_value(o.value) AS f;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "id"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "value"
+        and item.target_table == "dbo.result"
+        and item.target_column == "value"
+        for item in lineage
+    )
+
+def test_find_column_lineage_pivot():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="sales",
+                columns=["year", "amount"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT year, [2024], [2025]
+    INTO dbo.result
+    FROM dbo.sales
+    PIVOT (
+        SUM(amount)
+        FOR year IN ([2024], [2025])
+    ) AS p;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.sales"
+        and item.source_column == "amount"
+        and item.target_table == "dbo.result"
+        and item.target_column == "2024"
+        for item in lineage
+    )
+
+    assert any(
+        item.source_table == "dbo.sales"
+        and item.source_column == "amount"
+        and item.target_table == "dbo.result"
+        and item.target_column == "2025"
+        for item in lineage
+    )
+
+
+def test_find_column_lineage_unpivot():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="sales",
+                columns=["year", "2024", "2025"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT year, amount
+    INTO dbo.result
+    FROM dbo.sales
+    UNPIVOT (
+        amount FOR year IN ([2024], [2025])
+    ) AS u;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.sales"
+        and item.source_column == "2024"
+        and item.target_table == "dbo.result"
+        and item.target_column == "amount"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.sales"
+        and item.source_column == "2025"
+        and item.target_table == "dbo.result"
+        and item.target_column == "amount"
+        for item in lineage
+    )
+
+def test_find_column_lineage_window_function():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["id", "category", "created_at"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT id,
+           ROW_NUMBER() OVER (
+               PARTITION BY category
+               ORDER BY created_at
+           ) AS row_number
+    INTO dbo.result
+    FROM dbo.orders;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "id"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "category"
+        and item.target_column == "row_number"
+        and item.compute_column is not None
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "created_at"
+        and item.target_column == "row_number"
+        and item.compute_column is not None
+        for item in lineage
+    )
+
+def test_find_column_lineage_json_value():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["payload"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT JSON_VALUE(payload, '$.customer.name') AS customer_name
+    INTO dbo.result
+    FROM dbo.orders;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert len(lineage) == 1
+    item = lineage[0]
+    assert item.source_table == "dbo.orders"
+    assert item.source_column == "payload"
+    assert item.target_table == "dbo.result"
+    assert item.target_column == "customer_name"
+    assert item.compute_column is not None
+
+def test_find_column_lineage_openjson():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="orders",
+                columns=["payload"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT j.id, j.value
+    INTO dbo.result
+    FROM dbo.orders AS o
+    CROSS APPLY OPENJSON(o.payload)
+        WITH (
+            id int '$.id',
+            value varchar(100) '$.value'
+        ) AS j;
+    """
+
+    ast = parse_one(sql, dialect="tsql")
+    lineage_statements = find_column_lineage(ast, metadata)
+
+    assert len(lineage_statements) == 1
+    lineage = lineage_statements[0]
+
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "payload"
+        and item.target_table == "dbo.result"
+        and item.target_column == "id"
+        for item in lineage
+    )
+    assert any(
+        item.source_table == "dbo.orders"
+        and item.source_column == "payload"
+        and item.target_table == "dbo.result"
+        and item.target_column == "value"
+        for item in lineage
+    )
+
+
+def test_find_column_lineage_temp_table_across_batch():
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="source",
+                columns=["id", "value"],
+            )
+        ],
+    )
+
+    sql = """
+    SELECT id, value
+    INTO #temp
+    FROM dbo.source;
+
+    SELECT id
+    FROM #temp;
+    """
+
+    asts = parse(sql, dialect="tsql")
+    lineage_statements = []
+
+    for ast in find_parseable_ast(asts):
+        lineage_statements.extend(find_column_lineage(ast, metadata))
+
+    assert len(lineage_statements) == 2
+
+    first_lineage = lineage_statements[0]
+    assert any(
+        item.source_table == "dbo.source"
+        and item.source_column == "id"
+        and item.target_table == "#temp"
+        and item.target_column == "id"
+        for item in first_lineage
+    )
+
+    second_lineage = lineage_statements[1]
+    assert any(
+        item.source_table == "#temp"
+        and item.source_column == "id"
+        and item.target_table is None
+        and item.target_column == "id"
+        for item in second_lineage
+    )
+
+
+def test_find_column_lineage_table_variable():
+
+    metadata = Metadata(
+        host="server",
+        database="database",
+        objects=[
+            MetadataObject(
+                schema="dbo",
+                name="source",
+                columns=["id", "value"],
+            )
+        ],
+    )
+
+    sql = """
+    DECLARE @values TABLE (
+        id int,
+        value int
+    );
+
+    INSERT INTO @values(id, value)
+    SELECT id, value
+    FROM dbo.source;
+    """
+
+    asts = parse(sql, dialect="tsql")
+    lineage_statements = []
+
+    for ast in find_parseable_ast(asts):
+        lineage_statements.extend(find_column_lineage(ast, metadata))
+
+    assert lineage_statements
+
+    combined = [
+        item
+        for statement in lineage_statements
+        for item in statement
+    ]
+
+    assert any(
+        item.source_table == "dbo.source"
+        and item.source_column == "id"
+        and item.target_table == "@values"
+        and item.target_column == "id"
+        for item in combined
+    )
+    assert any(
+        item.source_table == "dbo.source"
+        and item.source_column == "value"
+        and item.target_table == "@values"
+        and item.target_column == "value"
+        for item in combined
+    )
 
 if __name__=="__main__":
     raise SystemExit(pytest.main([__file__,"-q"]))

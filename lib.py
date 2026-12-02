@@ -1,7 +1,7 @@
 from sqlglot import parse_one,exp,optimizer,parse
 from sqlglot.optimizer import traverse_scope,Scope
 from sqlglot.optimizer.scope import build_scope
-from typing import Set,Dict,List,Tuple,Optional
+from typing import Set,Dict,List,Tuple,Optional,FrozenSet
 from sqlglot.expressions import Expression
 import re
 from dataclasses import dataclass
@@ -30,12 +30,17 @@ class ColumnLineage:
     # raw sql expression if it is compute column
     compute_column:Optional[str] 
 
+@dataclass(frozen=True)
+class DmlSources:
+    tables:Dict[str,str]
+    derived:Dict[str,Expression]
+    ctes:Dict[str,Expression]
 
 # OPENROWSET(BULK 'path' , ...)
 
 OPENROWSET_BULK_PATTERN = re.compile(r"\bOPENROWSET\s*\(\s*BULK\b",re.IGNORECASE)
 
-# INSERT INTO target(c1,c2) EXEC proc ... ;
+INSERT_EXEC_MARKER = "__insert_exec__"
 
 INSERT_EXEC_PATTERN = re.compile(
     r"(\bINSERT\s+(?:INTO\s+)?(?:\[[^\]]+\]|[^\s(;\[])+\s*(?:\([^)]*\))?)\s*\bEXEC(?:UTE)?\b[^;]*(?=;)",
@@ -53,10 +58,9 @@ def parse_tsql(sql:str)->List[Expression]:
     we cannot actually know the source table of EXEC proc.The statement must end with end ";" (semi comma)
     
     """
-    
     sql = OPENROWSET_BULK_PATTERN.sub("OPENROWSET_BULK(",sql)
 
-    sql = INSERT_EXEC_PATTERN.sub(r"\1 SELECT NULL",sql)
+    sql = INSERT_EXEC_PATTERN.sub(r"\1 SELECT NULL AS " + INSERT_EXEC_MARKER,sql)
 
     return parse(sql,dialect="tsql")
 
@@ -177,6 +181,9 @@ def find_physical_column(ast:Expression)->List[Tuple[str,str]]:
 
 def find_column_lineage(ast:Expression,metadata:Metadata,dialect="tsql")->List[List[ColumnLineage]]:
 
+    if internal_is_insert_exec(ast):
+        return list()
+
     schema_mapping = internal_get_schema_mapping(metadata=metadata)
 
     lineage:List[List[ColumnLineage]] = list()
@@ -184,7 +191,7 @@ def find_column_lineage(ast:Expression,metadata:Metadata,dialect="tsql")->List[L
     try:
 
         ast = optimizer.qualify_tables.qualify_tables(ast, dialect=dialect)
-        ast = optimizer.qualify_columns.qualify_columns(ast, schema_mapping, dialect=dialect)
+        ast = optimizer.qualify_columns.qualify_columns(ast, schema_mapping, dialect=dialect, infer_schema=True)
         
     except Exception:
         pass
@@ -280,15 +287,7 @@ def internal_find_update_column_lineage(ast:Expression)->List[ColumnLineage]:
     if target_table is None:
         return list()
     
-    #exclude update target table name from map
-    # key = alias name , value = full table name
-
-    alias_map:Dict[str,str] = {
-        table.alias_or_name:internal_get_table_name(table)
-        for table in ast.find_all(exp.Table)
-        if table.alias_or_name!=target_table
-    }
-
+    sources = internal_find_dml_sources(ast=ast,target_table=target_table)
     for node in ast.expressions:
 
         if not isinstance(node,exp.EQ):
@@ -307,24 +306,24 @@ def internal_find_update_column_lineage(ast:Expression)->List[ColumnLineage]:
 
         for column in update_right_side.find_all(exp.Column):
 
-            source_table = alias_map[column.table]
+            for source_table,source_column,derived_by in internal_resolve_dml_column(column=column,sources=sources):
 
-            source_column = column.name
+                transformation = None
 
-            transformation = None
+                if not isinstance(update_right_side,exp.Column):
+                    transformation = update_right_side.sql()
+                elif derived_by is not None:
+                    transformation = derived_by
 
-            if not isinstance(update_right_side,exp.Column):
-                transformation = update_right_side.sql()
-
-            lineage.append(
-                ColumnLineage(
-                    source_table=source_table,
-                    source_column=source_column,
-                    target_table=target_table,
-                    target_column=target_column,
-                    compute_column=transformation
+                lineage.append(
+                    ColumnLineage(
+                        source_table=source_table,
+                        source_column=source_column,
+                        target_table=target_table,
+                        target_column=target_column,
+                        compute_column=transformation
+                    )
                 )
-            )
              
     return lineage
 
@@ -341,11 +340,7 @@ def internal_find_merge_column_lineage(ast:Expression)->List[ColumnLineage]:
 
     target_table = internal_get_table_name(merge_node.this)
 
-    alias_map:Dict[str,str] = {
-        table.alias_or_name:internal_get_table_name(table)
-        for table in ast.find_all(exp.Table)
-        if table.alias_or_name!=target_table
-    }
+    sources = internal_find_dml_sources(ast=ast,target_table=target_table)
 
     for when_node in merge_node.find_all(exp.When):
 
@@ -380,19 +375,17 @@ def internal_find_merge_column_lineage(ast:Expression)->List[ColumnLineage]:
 
                 for column in update_right_side.find_all(exp.Column):
 
-                    source_table = alias_map[column.table]
+                    for source_table,source_column,derived_by in internal_resolve_dml_column(column=column,sources=sources):
 
-                    source_column = column.name
-
-                    lineage.append(
-                        ColumnLineage(
-                            source_table=source_table,
-                            source_column=source_column,
-                            target_table=target_table,
-                            target_column=target_column,
-                            compute_column=transformation
+                        lineage.append(
+                            ColumnLineage(
+                                source_table=source_table,
+                                source_column=source_column,
+                                target_table=target_table,
+                                target_column=target_column,
+                                compute_column=transformation if transformation is not None else derived_by
+                            )
                         )
-                    )
 
         # WHEN NOT MATCHED THEN INSERT (...) VALUES (...)
 
@@ -411,24 +404,20 @@ def internal_find_merge_column_lineage(ast:Expression)->List[ColumnLineage]:
 
                 for column in source_column_expression.find_all(exp.Column):
 
-                    source_table = alias_map[column.table]
+                    for source_table,source_column,derived_by in internal_resolve_dml_column(column=column,sources=sources):
 
-                    source_column = column.name
-
-                    lineage.append(
-                        ColumnLineage(
-                            source_table=source_table,
-                            source_column=source_column,
-                            target_table=target_table,
-                            target_column=target_column,
-                            compute_column=transformation
+                        lineage.append(
+                            ColumnLineage(
+                                source_table=source_table,
+                                source_column=source_column,
+                                target_table=target_table,
+                                target_column=target_column,
+                                compute_column=transformation if transformation is not None else derived_by
+                            )
                         )
-                    )
 
             
     return lineage
-
-
 
 def internal_find_insert_into_column_lineage(ast:Expression)->List[ColumnLineage]:
     
@@ -468,12 +457,14 @@ def internal_find_insert_into_column_lineage(ast:Expression)->List[ColumnLineage
 
         for scope in traverse_scope(select_statement):
 
-            for source_table,source_column in internal_get_source_column(node=expression,scope=scope):
+            for source_table,source_column,derived_by in internal_get_source_column_detail(node=expression,scope=scope):
 
                 transformation = None
 
                 if not internal_is_direct_column_mapping(expression):
                     transformation = expression.sql()
+                elif derived_by is not None:
+                    transformation = derived_by
 
                 lineage.append(
                     ColumnLineage(
@@ -486,7 +477,6 @@ def internal_find_insert_into_column_lineage(ast:Expression)->List[ColumnLineage
                 )
     
     return lineage
-
 
 def internal_find_select_column_lineage(ast:Expression)->List[ColumnLineage]:
     """
@@ -517,12 +507,14 @@ def internal_find_select_column_lineage(ast:Expression)->List[ColumnLineage]:
             
             target_column = internal_get_output_alias_or_column(node=alias_or_column)
 
-            for source_table,source_column in internal_get_source_column(node=alias_or_column,scope=scope):
+            for source_table,source_column,derived_by in internal_get_source_column_detail(node=alias_or_column,scope=scope):
                 
                 transformation = None
 
                 if not internal_is_direct_column_mapping(alias_or_column):
                     transformation = alias_or_column.sql()
+                elif derived_by is not None:
+                    transformation = derived_by
 
                 lineage.append(
                     ColumnLineage(
@@ -547,13 +539,14 @@ def internal_is_direct_column_mapping(node:Expression)->bool:
 
 def internal_get_schema_mapping(metadata:Metadata)->MappingSchema:
 
-    schema_mapping:dict = {
-        metadata.database:{}
-    }
-    
-    database_mapping = schema_mapping[metadata.database]
+    database_mapping:dict = {}
 
     for obj in metadata.objects:
+
+        # sqlglot rejects a table without column
+
+        if len(obj.columns)==0:
+            continue
 
         if obj.schema not in database_mapping:
             database_mapping[obj.schema] = {}
@@ -563,8 +556,12 @@ def internal_get_schema_mapping(metadata:Metadata)->MappingSchema:
             for column in obj.columns
         }
 
-    return MappingSchema(schema_mapping)
-            
+    # sqlglot rejects an empty database
+
+    if len(database_mapping)==0:
+        return MappingSchema()
+
+    return MappingSchema({metadata.database:database_mapping})
 
 def internal_get_output_alias_or_column(node:Expression)->str:
     """
@@ -583,8 +580,21 @@ def internal_get_source_column(node:Expression,scope:Scope)->List[Tuple[str,str]
     """
     Get the List[(table excluding CTE,column)].
     """
+    return [
+        (table,column)
+        for table,column,_ in internal_get_source_column_detail(node=node,scope=scope)
+    ]
 
-    result:List[Tuple[str,str]] = list()
+
+def internal_get_source_column_detail(node:Expression,scope:Scope)->List[Tuple[str,str,Optional[str]]]:
+    """
+    same as internal_get_source_column function but it have additional derived_by.
+
+    derived_by = is the SQL of table valued function like CROSS APPPLY or SUM() function
+                 Return None if the column is just normal column of the table
+    """
+
+    result:List[Tuple[str,str,Optional[str]]] = list()
 
     search_node:Expression = node
 
@@ -595,15 +605,343 @@ def internal_get_source_column(node:Expression,scope:Scope)->List[Tuple[str,str]
         
         # get the table back from column (this work because the the table name are qualify) (column is in table.column format)
 
-        table_alias = column.table
-
-        source = scope.sources.get(table_alias)
-
-        if isinstance(source,exp.Table):
-            result.append((internal_get_table_name(source),column.name))
-
+        result.extend(internal_resolve_scope_column(column=column,scope=scope))
 
     return result
+
+def internal_resolve_scope_column(column:exp.Column,\
+                                  scope:Scope,\
+                                  follow_scopes:bool=False,\
+                                  ctes:Optional[Dict[str,Expression]]=None,\
+                                  path:FrozenSet[Tuple[int,int]]=frozenset())->List[Tuple[str,str,Optional[str]]]:
+    """
+    get the physical (table,column,dervided_by) of a column of the scope
+    """
+
+    table_alias = column.table
+
+    # if we cannot tell which table the column belong to, we can only guess the table name safely when there is single table
+
+    if table_alias=="":
+
+        if len(scope.selected_sources)!=1:
+            return list()
+
+        table_alias = next(iter(scope.selected_sources))
+
+        single_source = scope.sources.get(table_alias)
+
+        if isinstance(single_source,exp.Table) and single_source.args.get("pivots"):
+            return internal_get_pivot_column(column=column,\
+                                             table=single_source,\
+                                             pivot=single_source.args["pivots"][-1])
+
+    source = scope.sources.get(table_alias)
+
+    if source is None:
+
+        pivot_source = internal_find_pivot_source(table_alias=table_alias,scope=scope)
+
+        if pivot_source is None:
+            return list()
+
+        return internal_get_pivot_column(column=column,\
+                                         table=pivot_source[0],\
+                                         pivot=pivot_source[1])
+
+    # the table is the reference to a CTE in UPDATE and MERGE statement
+    if isinstance(source,exp.Table):
+        
+        if ctes is not None and not source.args.get("db") \
+            and source.name in ctes:
+
+            return internal_trace_query_column(query=ctes[source.name],\
+                                               column_name=column.name,\
+                                               ctes=ctes,\
+                                               path=path)
+
+        table_name = internal_get_table_name(source)
+
+        # table valued function has no physical table name
+
+        if table_name=="":
+            return list()
+
+        return [(table_name,column.name,None)]
+    
+    if isinstance(source,Scope):
+
+        lateral = source.expression
+
+        if isinstance(lateral,exp.Lateral) and\
+            lateral.this is not None and\
+            not isinstance(lateral.this,exp.Subquery):
+
+            derived_by = lateral.this.sql(dialect="tsql")
+
+            result:List[Tuple[str,str,Optional[str]]] = list()
+
+            for argument in lateral.this.find_all(exp.Column):
+
+                for table,column_name,_ in internal_resolve_scope_column(column=argument,\
+                                                                         scope=source,\
+                                                                         follow_scopes=follow_scopes,\
+                                                                         ctes=ctes,\
+                                                                         path=path):
+                    result.append((table,column_name,derived_by))
+
+            return result
+
+        if not follow_scopes:
+            return list()
+
+        # For CROSS APPLY (SELECT ...) AS x
+
+        if isinstance(lateral,exp.Lateral):
+
+            if isinstance(lateral.this,exp.Subquery)\
+                and isinstance(lateral.this.this,exp.Query):
+
+                return internal_trace_query_column(query=lateral.this.this,\
+                                                   column_name=column.name,\
+                                                   ctes=ctes,\
+                                                   path=path)
+            return list()
+
+        names = [name.lower() for name in lateral.named_selects]
+
+        if column.name.lower() not in names:
+            return list()
+
+        return internal_trace_scope_index(scope=source,\
+                                          index=names.index(column.name.lower()),\
+                                          ctes=ctes,\
+                                          path=path)
+
+    return list()
+
+def internal_trace_query_column(query:Expression,\
+                                column_name:str,\
+                                ctes:Optional[Dict[str,Expression]]=None,\
+                                path:FrozenSet[Tuple[int,int]]=frozenset())->List[Tuple[str,str,Optional[str]]]:
+    """
+    follow the output column of a query (CTE , dervived table) back to the physical columns
+    """
+
+    scope = build_scope(query)
+
+    if scope is None:
+        return list()
+
+    names = [name.lower() for name in query.named_selects]
+
+    if column_name.lower() not in names:
+        return list()
+
+    return internal_trace_scope_index(scope=scope,\
+                                      index=names.index(column_name.lower()),\
+                                      ctes=ctes,\
+                                      path=path)
+
+def internal_trace_scope_index(scope:Scope,\
+                               index:int,\
+                               ctes:Optional[Dict[str,Expression]],\
+                               path:FrozenSet[Tuple[int,int]])->List[Tuple[str,str,Optional[str]]]:
+    """
+    physical (table,column,derived_by) in index-th output column of the query of the scope
+    """
+
+    key = (id(scope.expression),index)
+
+    if key in path:
+        return list()
+
+    path = path | {key}
+
+    result:List[Tuple[str,str,Optional[str]]] = list()
+
+    # for UNION / EXCEPT / INTERRSECT , we have to match the output column by their position in SELECT
+
+    if isinstance(scope.expression,exp.SetOperation):
+
+        for branch in scope.union_scopes:
+            result.extend(internal_trace_scope_index(scope=branch,index=index,ctes=ctes,path=path))
+
+        return result
+
+    projections = scope.expression.expressions
+
+    if index>=len(projections):
+        return list()
+
+    projection = projections[index]
+
+    projection_derived_by = None
+
+    if not internal_is_direct_column_mapping(projection):
+        projection_derived_by = projection.sql(dialect="tsql")
+
+    for column in projection.find_all(exp.Column):
+
+        for table,column_name,derived_by in internal_resolve_scope_column(column=column,\
+                                                                          scope=scope,\
+                                                                          follow_scopes=True,\
+                                                                          ctes=ctes,\
+                                                                          path=path):
+            result.append((table,
+                           column_name,
+                           projection_derived_by if projection_derived_by is not None else derived_by))
+
+    return result
+
+def internal_find_pivot_source(table_alias:str,scope:Scope)->Optional[Tuple[exp.Table,exp.Pivot]]:
+    """
+    find the table and its PIVOT / UNPIVOT which have alias. For example FROM table PIVOT(...) AS table_alias
+    """
+
+    for source in scope.sources.values():
+
+        if not isinstance(source,exp.Table):
+            continue
+
+        for pivot in source.args.get("pivots") or []:
+
+            if pivot.alias.lower()==table_alias.lower():
+                return (source,pivot)
+
+    return None
+
+def internal_get_pivot_column(column:exp.Column,table:exp.Table,pivot:exp.Pivot)->List[Tuple[str,str,Optional[str]]]:
+    """
+    get the source columns of a column which in FROM table PIVOT (...) or FROM table UNPIVOT (...) 
+    """
+
+    table_name = internal_get_table_name(table)
+
+    column_name = column.name.lower()
+
+    # FOR year IN (...)
+
+    for_nodes = pivot.args.get("fields") or []
+
+    if pivot.args.get("unpivot"):
+
+        value_names = [node.name.lower() for node in pivot.expressions]
+
+        if column_name in value_names:
+
+            return [
+                (table_name,listed.name,None)
+                for node in for_nodes
+                for listed in (node.expressions or [])
+                if isinstance(listed,exp.Column)
+            ]
+
+        name_names = [node.this.name.lower() for node in for_nodes if node.this is not None]
+
+        if column_name in name_names:
+            return list()
+
+        return [(table_name,column.name,None)]
+
+    pivoted_names = [identifier.name.lower() for identifier in pivot.args.get("columns") or []]
+
+    if column_name in pivoted_names:
+
+        result:List[Tuple[str,str,Optional[str]]] = list()
+
+        for aggregate in pivot.expressions:
+
+            derived_by = aggregate.sql(dialect="tsql")
+
+            for source_column in aggregate.find_all(exp.Column):
+                result.append((table_name,source_column.name,derived_by))
+
+        return result
+
+    return [(table_name,column.name,None)]
+
+def internal_find_dml_sources(ast:Expression,target_table:str)->DmlSources:
+    """
+    find what the columns of UPDATE / MERGE can come from.
+    """
+
+    ctes:Dict[str,Expression] = {
+        cte.alias_or_name:cte.this
+        for cte in ast.find_all(exp.CTE)
+    }
+
+    # dervided table mean CTE or USING (SELECT ...) AS source , FROM (SELECT ...) AS source
+
+    derived:Dict[str,Expression] = dict(ctes)
+
+    for subquery in ast.find_all(exp.Subquery):
+
+        if subquery.alias!="" and isinstance(subquery.this,exp.Query):
+            derived[subquery.alias] = subquery.this
+
+    # In UPDATE t SET ... FROM dbo.target AS t. Ignore "t" because it is the alias of the UPDATE target table (dbo.target)
+
+    skip_ids:Set[int] = set()
+
+    update = ast.find(exp.Update)
+
+    if update is not None and isinstance(update.this,exp.Table):
+
+        if internal_resolve_table_alias(statement=update,table=update.this) is not update.this:
+            skip_ids.add(id(update.this))
+
+    tables:Dict[str,str] = dict()
+
+    for table in ast.find_all(exp.Table):
+
+        if id(table) in skip_ids or\
+            table.alias_or_name==target_table or\
+            table.alias_or_name in derived:
+            continue
+
+        table_name = internal_get_table_name(table)
+
+        if table_name!="":
+            tables[table.alias_or_name] = table_name
+
+    return DmlSources(tables=tables,derived=derived,ctes=ctes)
+
+def internal_resolve_dml_column(column:exp.Column,sources:DmlSources)->List[Tuple[str,str,Optional[str]]]:
+    """
+    get physical (table,column,dervied_by) of the column of UPDATE/MERGE statement.
+    Return empty if we are not sure
+    """
+
+    if column.table in sources.derived:
+
+        traced = internal_trace_query_column(query=sources.derived[column.table],\
+                                             column_name=column.name,\
+                                             ctes=sources.ctes)
+
+        return list(dict.fromkeys(traced))
+
+    if column.table in sources.tables:
+        return [(sources.tables[column.table],column.name,None)]
+
+    return list()
+
+def internal_is_insert_exec(ast:Expression)->bool:
+    """
+    check whether it is INSERT INTO target EXEC proc 
+    """
+
+    if not isinstance(ast,exp.Insert):
+        return False
+
+    select = ast.args.get("expression")
+
+    if not isinstance(select,exp.Select) or len(select.expressions)!=1:
+        return False
+
+    projection = select.expressions[0]
+
+    return isinstance(projection,exp.Alias) and projection.alias==INSERT_EXEC_MARKER
 
 def find_source_target_table(ast:Expression)->List[Tuple[Set[str],List[str]]]:
     """
@@ -1100,7 +1438,7 @@ def internal_find_select_statement_source_target(ast:Expression)->Tuple[Set[str]
         from_join_tables = [
 
             internal_get_table_name(source) for alias,(node,source) in scope.selected_sources.items() 
-            # table valued function like (OPENQUERY()) has no physical table name
+            #table valued function (OPENQUERY(...)) has no physical table name
             if isinstance(source,exp.Table) and internal_get_table_name(source)
 
         ]
@@ -1156,7 +1494,6 @@ def internal_find_update_node_table_name(ast:Expression)->Optional[str]:
     table = node.this.find(exp.Table)
 
     # replace alias with real base table name in UPDATE t SET ... FROM dbo.target AS t
-
     table = internal_resolve_table_alias(statement=node,table=table)
 
     #put the UPDATE table name as the target
